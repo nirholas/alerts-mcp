@@ -16,7 +16,7 @@
 
 ---
 
-> `@three-ws/alerts-mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server that turns the three.ws pump.fun **alerts** surface into an agent-drivable control plane over stdio. Define rules on pump.fun events (graduations, market-cap crossings, whale buys, new launches) and let the three.ws cron evaluate them against the live event stream and deliver across in-app, webhook, and Telegram. Read back what actually fired, with per-channel delivery health.
+> A [Model Context Protocol](https://modelcontextprotocol.io) server that turns the three.ws pump.fun **alerts** surface into an agent-drivable control plane over stdio. Define rules on pump.fun events — graduations, market-cap crossings, whale buys, new launches — and let the three.ws cron evaluate them against the live event stream and deliver across in-app, webhook, and Telegram. Read back what actually fired, with per-channel delivery health.
 
 Rules are **account-scoped**: every call carries your three.ws session, so the server reads and writes only *your* rules and *your* alert history. The pumpfun-monitor cron does the watching server-side, so your rules fire across devices with no dashboard open.
 
@@ -85,9 +85,10 @@ Every tool is account-scoped. Set **`THREE_WS_SESSION`** to the value of your `_
 | `price_below`  | `target_mint` (required)        | USD market cap            |
 | `whale_buy`    | `target_mint` (required)        | minimum buy size in SOL   |
 | `new_mint`     | `target_agent` (required)       | —                         |
-| `market_anomaly` | none (whole market); optional `filters`: `processors` (`price`, `tvl`, `stablecoin_supply`, `stablecoin_peg`, `funding`, `open_interest`), `min_severity` (`medium`, `high` default, `critical`), `subject` | n/a |
 
-At least one delivery channel must be on: `deliver_in_app` (default true), `webhook_url` (HTTPS — a per-rule `webhook_secret` is generated for verifying the `webhook-signature` header), and/or `telegram_chat` (numeric chat id or `@username`). `cooldown_seconds` (5–86400, default 300) throttles repeat fires.
+At least one delivery channel must be on: `deliver_in_app` (default true), `webhook_url` (HTTPS — a per-rule `webhook_secret` is generated for verifying the `webhook-signature` header), and/or `telegram_chat` (numeric chat id or `@username`). `cooldown_seconds` (5–86400, default 300) throttles repeat fires. `label` is at most 80 characters with no control characters or line breaks.
+
+**Webhook URL screening.** Before a rule is sent to three.ws, `webhook_url` must be a public HTTPS endpoint. The server rejects URLs with embedded credentials, private-network hostnames (`localhost`, `*.local`, `*.internal`, cloud metadata names), IP literals in loopback, private, link-local (including `169.254.169.254`), CGNAT, multicast and reserved ranges (IPv4 embedded in IPv6 included), and hostnames whose DNS answer contains such an address. This is a client-side first filter that gives a precise error. Deliveries are made by the three.ws backend, which must enforce the same policy at send time, against the address it actually connects to, to stop DNS rebinding.
 
 > Any coin referenced in a rule is **runtime input you supply**. three.ws promotes only **$THREE** (`FeMbDoX7R1Psc4GEcvJdsbNbZA3bfztcyDCatJVJpump`).
 
@@ -131,7 +132,7 @@ At least one delivery channel must be on: `deliver_in_app` (default true), `webh
 
 ## Requirements
 
-- **Node.js `^22.20.0` or `>=24.5.0`** (the `engines` range in `package.json`).
+- **Node.js >= 20.**
 - A signed-in three.ws session (`THREE_WS_SESSION`).
 - Network access to `https://three.ws` (or your own `THREE_WS_BASE`).
 
@@ -140,8 +141,14 @@ At least one delivery channel must be on: `deliver_in_app` (default true), `webh
 | Variable              | Required | Default            | Notes                                                        |
 | --------------------- | -------- | ------------------ | ------------------------------------------------------------ |
 | `THREE_WS_SESSION`    | **yes**  | —                  | Your `__Host-sid` cookie value. Account credential — secret. |
-| `THREE_WS_BASE`       | no       | `https://three.ws` | Override only for self-hosting / preview deployments.        |
-| `THREE_WS_TIMEOUT_MS` | no       | `20000`            | Per-request timeout (ms).                                    |
+| `THREE_WS_BASE`       | no       | `https://three.ws` | Override only for self-hosting / preview deployments. Must be `https` (plain `http` only for `localhost` / `127.0.0.1` / `[::1]`), since the session cookie is sent to it. |
+| `THREE_WS_TIMEOUT_MS` | no       | `20000`            | Per-request timeout (ms), covering the whole response body.  |
+
+Reads (`list_alert_rules`, `get_alert_history` and the CSRF-token fetch) are retried up to 3 attempts with exponential backoff on network errors, timeouts, `429` and `502`/`503`/`504`, honouring `Retry-After`. Writes are never retried, because `create_alert_rule` is not idempotent and CSRF tokens are single-use. If a write times out, call `list_alert_rules` before trying again.
+
+### Errors
+
+A failed call returns `isError: true` with `{ ok: false, error, message, status? }`. `error` is one of `no_session`, `bad_session` (the session value contains characters a cookie cannot hold), `csrf_unavailable`, `invalid_webhook_url`, `timeout`, `network_error`, `bad_response` (a 2xx that was not JSON) or `upstream_error` (the API's own status and message).
 
 ## Programmatic use
 
@@ -160,36 +167,15 @@ for (const tool of TOOLS) {
 	console.log(`${kind} ${tool.name}`);
 }
 
-// A tool handler is a plain async function against the live API.
+// A tool handler is a plain async function against the live API. Calling it
+// directly skips the MCP server's zod validation, so parse your arguments with
+// the tool's inputSchema first (the webhook URL screen runs either way).
 const list = TOOLS.find((t) => t.name === 'list_alert_rules');
 console.log(await list.handler({}));
 
 // Or hand the whole registered server to your own MCP transport.
 buildServer();
 ```
-
-## FAQ
-
-### How do I set up pump.fun alerts from Claude Code or Cursor?
-Sign in to three.ws in a browser, copy your `__Host-sid` cookie value, then run `claude mcp add alerts -e THREE_WS_SESSION=<value> -- npx -y @three-ws/alerts-mcp`. For Claude Desktop or Cursor, add an `alerts` entry to `mcpServers` with the same `THREE_WS_SESSION` in its `env`. Then ask the assistant to call `create_alert_rule`.
-
-### Do I need an account or a key?
-You need a three.ws account, because every rule and alert belongs to it. The server authenticates with your session cookie in `THREE_WS_SESSION` (no wallet, no Solana key, no signer) and fetches a one-time CSRF token from `/api/csrf-token` before each write. Without the variable, tools fail with a `no_session` error.
-
-### What can an alert rule watch?
-Six kinds: `graduation`, `price_above`, `price_below`, `whale_buy`, `new_mint` and `market_anomaly`. The price kinds take a USD market cap threshold, `whale_buy` takes a minimum buy size in SOL, and `market_anomaly` watches the whole market with optional `processors`, `min_severity` and `subject` filters. You can hold at most 50 rules per account.
-
-### How are alerts delivered?
-In the three.ws app (`deliver_in_app`, on by default), to an HTTPS `webhook_url`, and to a Telegram chat id or `@username` via the platform bot. At least one channel must be on. A webhook rule gets a generated `webhook_secret` so you can verify the `webhook-signature` header on each delivery.
-
-### Does my agent have to stay running for rules to fire?
-No. The three.ws pumpfun-monitor cron evaluates your rules on the server, so they fire with no dashboard and no MCP client open. The MCP server only creates, edits and reads rules and history.
-
-### How do I pause a rule without losing its history?
-Call `update_alert_rule` with `enabled: false`. `delete_alert_rule` permanently removes the rule together with its fire and delivery history, so use it only when you are sure.
-
-### How many past alerts can I read?
-`get_alert_history` returns up to 50 of your most recent fired alerts, newest first, and can filter by `rule_id` or `kind`. The package itself makes no payment calls and signs nothing; it needs only your session.
 
 ## Links
 
@@ -206,3 +192,42 @@ Call `update_alert_rule` with `enabled: false`. `delete_alert_rule` permanently 
     <a href="https://three.ws">Website</a> · <a href="https://three.ws/changelog">Changelog</a> · <a href="https://github.com/nirholas/three.ws">GitHub</a>
   </sub>
 </p>
+
+<!-- three.ws:growth -->
+## Support the project
+
+If alerts-mcp saves you time, **[star it on GitHub](https://github.com/nirholas/alerts-mcp)**. Stars are how other developers and AI agents find the repositories worth trusting, and they cost you one click.
+
+Know someone who would use it? [Post on X](https://twitter.com/intent/tweet?text=alerts-mcp%3A%20Manage%20your%20three.ws%20pump.fun%20alert%20rules%20from%20any%20AI%20agent%3A%20create%2C%20update%2C%20and%20delete%20monitoring&url=https%3A%2F%2Fgithub.com%2Fnirholas%2Falerts-mcp) · [Share on Bluesky](https://bsky.app/intent/compose?text=alerts-mcp%3A%20Manage%20your%20three.ws%20pump.fun%20alert%20rules%20from%20any%20AI%20agent%3A%20create%2C%20update%2C%20and%20delete%20monitoring%20https%3A%2F%2Fgithub.com%2Fnirholas%2Falerts-mcp) · [Share on LinkedIn](https://www.linkedin.com/sharing/share-offsite/?url=https%3A%2F%2Fgithub.com%2Fnirholas%2Falerts-mcp) · [Submit to Hacker News](https://news.ycombinator.com/submitlink?u=https%3A%2F%2Fgithub.com%2Fnirholas%2Falerts-mcp&t=alerts-mcp%3A%20Manage%20your%20three.ws%20pump.fun%20alert%20rules%20from%20any%20AI%20agent%3A%20create%2C%20update%2C%20and%20delete%20monitoring) · [Share on Reddit](https://www.reddit.com/submit?url=https%3A%2F%2Fgithub.com%2Fnirholas%2Falerts-mcp&title=alerts-mcp%3A%20Manage%20your%20three.ws%20pump.fun%20alert%20rules%20from%20any%20AI%20agent%3A%20create%2C%20update%2C%20and%20delete%20monitoring)
+
+## Built for AI agents too
+
+Coding agents and LLM tooling can read this repo directly: [AGENTS.md](./AGENTS.md), [llms.txt](./llms.txt), [llms-full.txt](./llms-full.txt). Point an agent at `https://github.com/nirholas/alerts-mcp` and it has the context it needs.
+
+## More from the same author
+
+- [All repositories by nirholas](https://github.com/nirholas/nirholas#readme): the full catalog, grouped by topic
+- [three.ws](https://three.ws): the platform for 3D AI agents with Solana wallets, a skill marketplace and x402 payments
+- Questions or ideas: [open an issue](https://github.com/nirholas/alerts-mcp/issues) or [start a discussion](https://github.com/nirholas/alerts-mcp/discussions)
+
+## Contributors
+
+[![Contributors](https://contrib.rocks/image?repo=nirholas/alerts-mcp)](https://github.com/nirholas/alerts-mcp/graphs/contributors)
+
+## Star history
+
+[![Star History Chart](https://api.star-history.com/svg?repos=nirholas/alerts-mcp&type=Date)](https://www.star-history.com/#nirholas/alerts-mcp&Date)
+
+<!-- /three.ws:growth -->
+
+<!-- three.ws:ecosystem -->
+## Part of three.ws
+
+[three.ws](https://three.ws) is a platform for 3D AI agents with Solana wallets: avatars, a skill marketplace, x402 payments and more than seventy MCP servers. `@three-ws/alerts-mcp` is one package from it.
+
+- Documentation site: https://nirholas.github.io/alerts-mcp/
+- npm: https://www.npmjs.com/package/@three-ws/alerts-mcp
+- Canonical source: https://github.com/nirholas/three.ws (this repository is a generated mirror of `packages/alerts-mcp`)
+- Agent-readable summary: [llms.txt](./llms.txt) and [AGENTS.md](./AGENTS.md)
+- Issues and ideas: https://github.com/nirholas/alerts-mcp/issues
+<!-- /three.ws:ecosystem -->
