@@ -67,6 +67,6 @@
 		"@types/node": "^26.6.12",
 		"eslint": "^10.16.0",
 		"globals": "^17.15.0",
-		"typescript": "~7.0.2"
+		"typescript": "~7.1.2"
 	}
 }
